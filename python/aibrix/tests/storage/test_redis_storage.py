@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
@@ -25,7 +26,7 @@ from aibrix.metadata.core.metrics import (
     reset_backend_operation_count,
 )
 from aibrix.storage import RedisStorage, StorageType, create_storage
-from aibrix.storage.base import StorageConfig
+from aibrix.storage.base import BufferedEntry, PutObjectOptionsBuilder, StorageConfig
 from aibrix.storage.redis import _TrackedRedisClientProxy
 from aibrix.storage.redis_upgrade import (
     REDIS_STORAGE_LATEST_VERSION,
@@ -84,6 +85,53 @@ requires_redis = pytest.mark.skipif(
 def get_redis_storage(**kwargs):
     """Helper to create Redis storage with environment-based configuration."""
     return create_storage(StorageType.REDIS, **kwargs)
+
+
+@requires_redis
+@pytest.mark.asyncio
+async def test_real_redis_unlock_buffer_performance_localhost(record_property):
+    storage = get_redis_storage()
+    buffer_reference = storage.get_global_buffer_reference(
+        "redis-perf-buffer",
+        provider="memory",
+        policy="boundflush",
+        max_items=100,
+        max_bytes=65_536,
+        persist_delay_ms=10,
+    )
+    assert buffer_reference is not None
+    options = PutObjectOptionsBuilder().buffer_instance(buffer_reference).build()
+    key_prefix = "bench/unlock"
+    total_ops = 1_000
+    concurrency = 32
+    payload = b"x" * 32
+
+    async def worker(worker_id: int) -> None:
+        for offset in range(worker_id, total_ops, concurrency):
+            await storage.put_object(
+                f"{key_prefix}/item-{offset}",
+                payload,
+                options=options,
+            )
+
+    started_at = time.monotonic()
+    await asyncio.gather(*(worker(worker_id) for worker_id in range(concurrency)))
+    await buffer_reference.buffer.wait_for_storage_flush()
+    elapsed_s = max(time.monotonic() - started_at, 1e-9)
+    ops_per_second = total_ops / elapsed_s
+
+    record_property("redis_buffer_total_ops", total_ops)
+    record_property("redis_buffer_elapsed_s", elapsed_s)
+    record_property("redis_buffer_ops_per_second", ops_per_second)
+
+    assert await storage.get_object(f"{key_prefix}/item-0") == payload
+    assert await storage.get_object(f"{key_prefix}/item-{total_ops - 1}") == payload
+    assert ops_per_second > 0
+
+    keys, _ = await storage.list_objects(prefix=f"{key_prefix}/")
+    if keys:
+        await storage.delete_objects(keys)
+    await storage.close()
 
 
 def _build_upgrade_fake() -> FakeRedisClient:
@@ -572,6 +620,116 @@ async def test_put_object_skips_zscore_on_first_insert(monkeypatch):
     await storage.close()
 
 
+@pytest.mark.asyncio
+async def test_put_object_pipeline_write_keeps_hierarchical_indexes(monkeypatch):
+    storage = RedisStorage()
+    fake_redis = _build_upgrade_fake()
+    fake_redis.zsets = {"timestamps:all": {}}
+
+    class FakePipeline:
+        def __init__(self, client):
+            self._client = client
+            self._ops = []
+
+        def set(self, *args, **kwargs):
+            self._ops.append(("set", args, kwargs))
+
+        def zadd(self, *args, **kwargs):
+            self._ops.append(("zadd", args, kwargs))
+
+        def sadd(self, *args, **kwargs):
+            self._ops.append(("sadd", args, kwargs))
+
+        async def execute(self):
+            results = []
+            for op_name, args, kwargs in self._ops:
+                results.append(await getattr(self._client, op_name)(*args, **kwargs))
+            return results
+
+    class FakePipelineRedis:
+        def __init__(self, client):
+            self._client = client
+
+        def pipeline(self, transaction: bool = True, shard_hint=None):
+            del transaction, shard_hint
+            return FakePipeline(self._client)
+
+        def __getattr__(self, name: str):
+            return getattr(self._client, name)
+
+    async def fake_get_redis():
+        return FakePipelineRedis(fake_redis)
+
+    monkeypatch.setattr(storage, "_get_redis", fake_get_redis)
+    monkeypatch.setattr("aibrix.storage.redis.time.time", lambda: 123.0)
+
+    options = PutObjectOptionsBuilder().pipeline_write().build()
+    await storage.put_object("batchjob/job-a", b"v1", options=options)
+
+    assert fake_redis.zscore_calls == 0
+    assert fake_redis.zsets["timestamps:all"] == {"batchjob/job-a": 123.0}
+    assert fake_redis.sets["batchjob:index"] == {"job-a"}
+    assert fake_redis.zsets["timestamps:batchjob"] == {"job-a": 123.0}
+
+    await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_persist_buffered_entries_keeps_hierarchical_indexes(monkeypatch):
+    storage = RedisStorage()
+    fake_redis = _build_upgrade_fake()
+    fake_redis.zsets = {"timestamps:all": {}}
+
+    class FakePipeline:
+        def __init__(self, client):
+            self._client = client
+            self._ops = []
+
+        def set(self, *args, **kwargs):
+            self._ops.append(("set", args, kwargs))
+
+        def zadd(self, *args, **kwargs):
+            self._ops.append(("zadd", args, kwargs))
+
+        def sadd(self, *args, **kwargs):
+            self._ops.append(("sadd", args, kwargs))
+
+        async def execute(self):
+            results = []
+            for op_name, args, kwargs in self._ops:
+                results.append(await getattr(self._client, op_name)(*args, **kwargs))
+            return results
+
+    class FakePipelineRedis:
+        def __init__(self, client):
+            self._client = client
+
+        def pipeline(self, transaction: bool = True, shard_hint=None):
+            del transaction, shard_hint
+            return FakePipeline(self._client)
+
+        def __getattr__(self, name: str):
+            return getattr(self._client, name)
+
+    async def fake_get_redis():
+        return FakePipelineRedis(fake_redis)
+
+    monkeypatch.setattr(storage, "_get_redis", fake_get_redis)
+    monkeypatch.setattr("aibrix.storage.redis.time.time", lambda: 456.0)
+
+    await storage._persist_buffered_entries(
+        [("batchjob/job-a", BufferedEntry(data=b"done:etag-1"))]
+    )
+
+    assert fake_redis.zscore_calls == 0
+    assert fake_redis.values["batchjob/job-a"] == b"done:etag-1"
+    assert fake_redis.zsets["timestamps:all"] == {"batchjob/job-a": 456.0}
+    assert fake_redis.sets["batchjob:index"] == {"job-a"}
+    assert fake_redis.zsets["timestamps:batchjob"] == {"job-a": 456.0}
+
+    await storage.close()
+
+
 # Integration tests - enabled when Redis is available
 @requires_redis
 @pytest.mark.asyncio
@@ -864,6 +1022,10 @@ def test_put_object_options_validation():
     assert options.ttl_milliseconds is None
     assert options.set_if_not_exists is False
     assert options.set_if_exists is False
+    assert options.buffer_prefix is None
+    assert options.buffer_provider is None
+    assert options.buffer_policy is None
+    assert options.pipeline_write is False
 
     # Valid options with TTL seconds
     options = PutObjectOptions(ttl_seconds=60)
@@ -884,6 +1046,12 @@ def test_put_object_options_validation():
         ValueError, match="Cannot specify both ttl_seconds and ttl_milliseconds"
     ):
         PutObjectOptions(ttl_seconds=60, ttl_milliseconds=60000)
+
+    with pytest.raises(
+        ValueError,
+        match="Intermediate buffer options require either prefix or global scope",
+    ):
+        PutObjectOptions(buffer_provider="memory")
 
 
 def test_put_object_options_builder():
@@ -908,6 +1076,34 @@ def test_put_object_options_builder():
     options = PutObjectOptionsBuilder().if_exists().build()
     assert options.set_if_exists is True
     assert options.set_if_not_exists is False
+
+    options = PutObjectOptionsBuilder().buffer("prefix/a", "memory").build()
+    assert options.buffer_scope == "prefix"
+    assert options.buffer_prefix == "prefix/a"
+    assert options.buffer_provider == "memory"
+    assert options.buffer_policy == "unlimited"
+
+    options = PutObjectOptionsBuilder().global_buffer("metastore", "memory").build()
+    assert options.buffer_scope == "global"
+    assert options.buffer_name == "metastore"
+    assert options.buffer_provider == "memory"
+    assert options.buffer_policy == "unlimited"
+
+    options = (
+        PutObjectOptionsBuilder()
+        .global_buffer("metastore", "memory")
+        .boundflush(max_items=10, max_bytes=128, persist_delay_ms=50)
+        .build()
+    )
+    assert options.buffer_scope == "global"
+    assert options.buffer_name == "metastore"
+    assert options.buffer_policy == "boundflush"
+    assert options.buffer_max_items == 10
+    assert options.buffer_max_bytes == 128
+    assert options.buffer_persist_delay_ms == 50
+
+    options = PutObjectOptionsBuilder().pipeline_write().build()
+    assert options.pipeline_write is True
 
     # Test chaining
     options = PutObjectOptionsBuilder().ttl_seconds(300).if_not_exists().build()

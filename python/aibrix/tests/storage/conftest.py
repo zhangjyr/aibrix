@@ -66,6 +66,15 @@ class NativeMultipartTestStorage(BaseStorage2):
         metadata: dict[str, str] | None = None,
         options: Any = None,
     ) -> bool:
+        if await self._maybe_put_buffered_object(
+            key,
+            data,
+            content_type,
+            metadata,
+            options,
+        ):
+            return True
+
         reader = self._wrap_data(data)
         payload = reader.read_all()
         if not isinstance(data, Reader):
@@ -86,6 +95,10 @@ class NativeMultipartTestStorage(BaseStorage2):
         range_start: int | None = None,
         range_end: int | None = None,
     ) -> bytes:
+        buffered_data = await self._get_buffered_object(key, range_start, range_end)
+        if buffered_data is not None:
+            return buffered_data
+
         if key not in self.objects:
             raise FileNotFoundError(f"Object not found: {key}")
 
@@ -95,6 +108,9 @@ class NativeMultipartTestStorage(BaseStorage2):
         return data[start : end + 1]
 
     async def delete_object(self, key: str) -> None:
+        if await self._delete_buffered_object(key):
+            return
+
         self.delete_object_calls.append(key)
         self.objects.pop(key, None)
         self.object_metadata.pop(key, None)
@@ -116,9 +132,14 @@ class NativeMultipartTestStorage(BaseStorage2):
         return page, str(next_offset) if next_offset < len(keys) else None
 
     async def object_exists(self, key: str) -> bool:
+        if await self._buffered_object_exists(key):
+            return True
         return key in self.objects
 
     async def get_object_size(self, key: str) -> int:
+        buffered_size = await self._get_buffered_object_size(key)
+        if buffered_size is not None:
+            return buffered_size
         return len(await self.get_object(key))
 
     async def head_object(self, key: str) -> ObjectMetadata:

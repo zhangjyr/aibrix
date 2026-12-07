@@ -82,6 +82,15 @@ class TOSStorage(BaseStorage2):
         options: Optional[PutObjectOptions] = None,
     ) -> bool:
         """Put an object to TOS."""
+        if await self._maybe_put_buffered_object(
+            key,
+            data,
+            content_type,
+            metadata,
+            options,
+        ):
+            return True
+
         # Validate options (TOS doesn't support advanced options)
         self._validate_put_options(options)
 
@@ -146,6 +155,10 @@ class TOSStorage(BaseStorage2):
         range_end: Optional[int] = None,
     ) -> bytes:
         """Get an object from TOS with optional range support."""
+        buffered_data = await self._get_buffered_object(key, range_start, range_end)
+        if buffered_data is not None:
+            return buffered_data
+
         kwargs: dict[str, Union[str, int]] = {
             "bucket": self.bucket_name,
             "key": key,
@@ -169,6 +182,8 @@ class TOSStorage(BaseStorage2):
 
     async def delete_object(self, key: str) -> None:
         """Delete an object from TOS."""
+        if await self._delete_buffered_object(key):
+            return
 
         def _delete_object():
             try:
@@ -272,6 +287,9 @@ class TOSStorage(BaseStorage2):
 
     async def object_exists(self, key: str) -> bool:
         """Check if object exists in TOS."""
+        buffered_exists = await self._buffered_object_exists(key)
+        if buffered_exists is not None:
+            return buffered_exists
 
         def _head_object():
             try:
@@ -286,6 +304,9 @@ class TOSStorage(BaseStorage2):
 
     async def get_object_size(self, key: str) -> int:
         """Get object size in bytes."""
+        buffered_size = await self._get_buffered_object_size(key)
+        if buffered_size is not None:
+            return buffered_size
 
         def _head_object():
             try:

@@ -409,6 +409,24 @@ async def test_finalize_job_output_data_emits_stage_metrics(mock_storage, monkey
     )
 
 
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_flushes_unlock_buffer_before_early_return(
+    mock_storage,
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-flush-before-early-return")
+    batch_job.status.temp_output_file_id = None
+
+    with patch(
+        "aibrix.batch.storage.adapter.flush_unlock_request_buffer",
+        new_callable=AsyncMock,
+    ) as mock_flush_unlock_request_buffer:
+        finalized_job = await adapter.finalize_job_output_data(batch_job)
+
+    assert finalized_job is batch_job
+    mock_flush_unlock_request_buffer.assert_awaited_once_with()
+
+
 def test_finalize_telemetry_env_gate_suppresses_emits(mock_storage, monkeypatch):
     adapter = BatchStorageAdapter(mock_storage)
     timers = []

@@ -26,6 +26,7 @@ from aibrix.batch.job_entity.batch_job import BatchUsage
 from aibrix.batch.storage.batch_metastore import (
     METASTORE_LIST_PAGE_SIZE,
     delete_metadata,
+    flush_unlock_request_buffer,
     get_metadata,
     get_metastore_type,
     is_request_done,
@@ -461,28 +462,9 @@ class BatchStorageAdapter:
         )
 
     async def finalize_job_output_data(self, job: BatchJob) -> BatchJob:
-        authoritative_total = job.status.request_counts.total
-        if (
-            job.status.output_file_id is None
-            or job.status.error_file_id is None
-            or job.status.temp_output_file_id is None
-            or job.status.temp_error_file_id is None
-        ):
-            # Skipping aggregation leaves the job with no output file, yet the
-            # caller still marks it done -- so this path is indistinguishable
-            # from a clean finish unless it says so here.
-            logger.error(
-                "Skipping output aggregation: job is missing output file ids",
-                job_id=job.job_id,
-                output_file_id=job.status.output_file_id,
-                error_file_id=job.status.error_file_id,
-                temp_output_file_id=job.status.temp_output_file_id,
-                temp_error_file_id=job.status.temp_error_file_id,
-            )  # type: ignore[call-arg]
-            return job
-
-        total_start = time.perf_counter()
         prefix = self._get_request_meta_output_key(job, None)
+        authoritative_total = job.status.request_counts.total
+        total_start = time.perf_counter()
         output: List[Dict[str, str | int]] = []
         error: List[Dict[str, str | int]] = []
         completed = 0
@@ -500,6 +482,25 @@ class BatchStorageAdapter:
 
         total_emitted = False
         try:
+            await flush_unlock_request_buffer()
+            if (
+                job.status.output_file_id is None
+                or job.status.error_file_id is None
+                or job.status.temp_output_file_id is None
+                or job.status.temp_error_file_id is None
+            ):
+                # Even when aggregation cannot proceed, flush any pending unlock
+                # writes so request completion metadata is durable before the
+                # caller transitions the job state.
+                logger.error(
+                    "Skipping output aggregation: job is missing output file ids",
+                    job_id=job.job_id,
+                    output_file_id=job.status.output_file_id,
+                    error_file_id=job.status.error_file_id,
+                    temp_output_file_id=job.status.temp_output_file_id,
+                    temp_error_file_id=job.status.temp_error_file_id,
+                )  # type: ignore[call-arg]
+                return job
             while True:
                 # 1. Get keys
                 stage_start = time.perf_counter()

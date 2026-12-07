@@ -111,6 +111,15 @@ class LocalStorage(BaseStorage2):
         options: Optional[PutObjectOptions] = None,
     ) -> bool:
         """Put an object to local filesystem."""
+        if await self._maybe_put_buffered_object(
+            key,
+            data,
+            content_type,
+            metadata,
+            options,
+        ):
+            return True
+
         # Validate options (local storage doesn't support advanced options)
         self._validate_put_options(options)
 
@@ -260,6 +269,10 @@ class LocalStorage(BaseStorage2):
         range_end: Optional[int] = None,
     ) -> bytes:
         """Get an object from local filesystem."""
+        buffered_data = await self._get_buffered_object(key, range_start, range_end)
+        if buffered_data is not None:
+            return buffered_data
+
         content_type, metadata, _, _, _ = await self._load_metadata(key)
         full_path = self._get_full_path(key, content_type, metadata)
 
@@ -287,6 +300,9 @@ class LocalStorage(BaseStorage2):
 
     async def delete_object(self, key: str) -> None:
         """Delete an object from local filesystem."""
+        if await self._delete_buffered_object(key):
+            return
+
         content_type, metadata, _, _, _ = await self._load_metadata(key)
         full_path = self._get_full_path(key, content_type, metadata)
         metadata_path = self._get_metadata_path(key)
@@ -414,12 +430,20 @@ class LocalStorage(BaseStorage2):
 
     async def object_exists(self, key: str) -> bool:
         """Check if object exists."""
+        buffered_exists = await self._buffered_object_exists(key)
+        if buffered_exists is not None:
+            return buffered_exists
+
         content_type, metadata, _, _, _ = await self._load_metadata(key)
         full_path = self._get_full_path(key, content_type, metadata)
         return full_path.exists() and full_path.is_file()
 
     async def get_object_size(self, key: str) -> int:
         """Get object size in bytes."""
+        buffered_size = await self._get_buffered_object_size(key)
+        if buffered_size is not None:
+            return buffered_size
+
         content_type, metadata, _, _, _ = await self._load_metadata(key)
         full_path = self._get_full_path(key, content_type, metadata)
 

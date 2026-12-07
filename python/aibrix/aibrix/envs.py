@@ -164,6 +164,38 @@ BATCH_SESSION_RETRY_MAX_DELAY_S = float(
 BATCH_SESSION_LIVENESS_FAILURE_THRESHOLD = int(
     os.getenv("AIBRIX_BATCH_SESSION_LIVENESS_FAILURE_THRESHOLD", "5")
 )
+BATCH_UNLOCK_BUFFER_PROVIDER = (
+    os.getenv(
+        "AIBRIX_BATCH_UNLOCK_BUFFER_PROVIDER",
+        "disabled",
+    )
+    .strip()
+    .lower()
+)
+BATCH_UNLOCK_BUFFER_MAX_ITEMS = max(
+    int(os.getenv("AIBRIX_BATCH_UNLOCK_BUFFER_MAX_ITEMS", "128")),
+    0,
+)
+BATCH_UNLOCK_BUFFER_MAX_BYTES = max(
+    int(os.getenv("AIBRIX_BATCH_UNLOCK_BUFFER_MAX_BYTES", "262144")),
+    0,
+)
+BATCH_UNLOCK_BUFFER_PERSIST_DELAY_MS = max(
+    int(os.getenv("AIBRIX_BATCH_UNLOCK_BUFFER_PERSIST_DELAY_MS", "50")),
+    0,
+)
+BATCH_MULTIPART_BUFFER_PROVIDER = (
+    os.getenv(
+        "AIBRIX_BATCH_MULTIPART_BUFFER_PROVIDER",
+        "disabled",
+    )
+    .strip()
+    .lower()
+)
+BATCH_MULTIPART_BUFFER_LOCAL_PATH = os.getenv(
+    "AIBRIX_BATCH_MULTIPART_BUFFER_LOCAL_PATH",
+    os.path.join("/tmp", "aibrix", "multipart-buffer"),
+)
 
 # Metric Standardizing Related Config
 # Scrape config

@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import tos
 
+from aibrix import envs
 from aibrix.storage import base2 as base2_module
 from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
@@ -175,6 +176,49 @@ class TestBaseStorage2:
             storage._multipart_upload_part_key(upload_id, 3),
             storage._multipart_upload_part_key(upload_id, 4),
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider", ["memory", "local"])
+    async def test_small_parts_completion_uses_intermediate_buffer_provider(
+        self, monkeypatch, tmp_path, provider
+    ):
+        monkeypatch.setattr(envs, "BATCH_MULTIPART_BUFFER_PROVIDER", provider)
+        monkeypatch.setattr(
+            envs,
+            "BATCH_MULTIPART_BUFFER_LOCAL_PATH",
+            str(tmp_path / "multipart-buffer"),
+        )
+        storage = NativeMultipartTestStorage(multipart_threshold=8)
+        key = "test/intermediate_buffered_small_parts.txt"
+        upload_id = await storage.create_multipart_upload(
+            key,
+            content_type="text/plain",
+            small_parts=True,
+        )
+
+        parts: list[dict[str, Union[str, int]]] = []
+        for part_number, payload in enumerate((b"abc", b"def", b"ghi"), start=1):
+            etag = await storage.upload_part(key, upload_id, part_number, payload)
+            parts.append({"part_number": part_number, "etag": etag})
+
+        assert storage.native_upload_part_calls == []
+        assert not any(
+            object_key.startswith(".multipart/") for object_key in storage.objects
+        )
+        if provider == "local":
+            assert (tmp_path / "multipart-buffer" / ".multipart" / upload_id).exists()
+
+        failed_parts = await storage.complete_multipart_upload(key, upload_id, parts)
+
+        assert failed_parts == []
+        assert await storage.get_object(key) == b"abcdefghi"
+        assert not any(
+            put_key.startswith(".multipart/") for put_key in storage.put_object_calls
+        )
+        if provider == "local":
+            assert not (
+                tmp_path / "multipart-buffer" / ".multipart" / upload_id
+            ).exists()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("part_count", [900, 999, 1000, 1205, 5000])

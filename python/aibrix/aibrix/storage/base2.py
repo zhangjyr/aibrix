@@ -53,6 +53,9 @@ class BaseStorage2(BaseStorage):
                 if isinstance(provided_part, bytes):
                     return part, provided_part
             try:
+                buffered_part = await self._get_buffered_object(staged_part_key)
+                if buffered_part is not None:
+                    return part, buffered_part
                 return part, await self.get_object(staged_part_key)
             except Exception as exc:
                 if local_part_provider is not None and tolerate_part_get_error:
@@ -128,8 +131,15 @@ class BaseStorage2(BaseStorage):
         | None = None,
     ) -> list[dict[str, Union[str, int]]]:
         """Complete small-parts uploads using bounded native multipart reassembly."""
+        upload_metadata: dict[str, object] | None = None
         try:
-            metadata_data = await self.get_object(self._multipart_upload_key(upload_id))
+            metadata_data = await self._get_buffered_object(
+                self._multipart_upload_key(upload_id)
+            )
+            if metadata_data is None:
+                metadata_data = await self.get_object(
+                    self._multipart_upload_key(upload_id)
+                )
             upload_metadata = ast.literal_eval(metadata_data.decode("utf-8"))
         except Exception:
             if self.is_native_multipart_supported():
@@ -137,8 +147,12 @@ class BaseStorage2(BaseStorage):
                 return []
             raise ValueError(f"Upload ID {upload_id} not found or corrupted")
 
-        content_type = upload_metadata.get("content_type")
-        metadata = upload_metadata.get("metadata", {})
+        if upload_metadata is None:
+            raise ValueError(f"Upload ID {upload_id} not found or corrupted")
+        raw_content_type = upload_metadata.get("content_type")
+        content_type = raw_content_type if isinstance(raw_content_type, str) else None
+        raw_metadata = upload_metadata.get("metadata", {})
+        metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
         sorted_parts = sorted(parts, key=lambda p: p["part_number"])
         staged_part_keys: list[str] = []
         for part in sorted_parts:
@@ -256,6 +270,9 @@ class BaseStorage2(BaseStorage):
         upload_id: str,
     ) -> None:
         """Abort multipart upload with best-effort cleanup for base2 small parts."""
+        buffered_upload = await self._delete_buffered_prefix(
+            self._multipart_buffer_prefix(upload_id)
+        )
         prefix = self._multipart_upload_key(upload_id, "")
         no_multipart_data = True
         objects_to_delete: list[str] = []
@@ -279,7 +296,11 @@ class BaseStorage2(BaseStorage):
                     except Exception:
                         pass
 
-        if no_multipart_data and self.is_native_multipart_supported():
+        if (
+            no_multipart_data
+            and self.is_native_multipart_supported()
+            and not buffered_upload
+        ):
             await self._native_abort_multipart_upload(key, upload_id)
 
     async def _flush_native_aggregate_part(

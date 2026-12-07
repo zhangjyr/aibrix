@@ -28,16 +28,24 @@ from aibrix.batch.job_entity import (
 )
 from aibrix.logger import init_logger
 from aibrix.storage import BaseStorage, StorageConfig, StorageType, create_storage
-from aibrix.storage.base import PutObjectOptionsBuilder
+from aibrix.storage.base import PutObjectOptions
+from aibrix.storage.intermediate_buffer import IntermediateBufferReference
 from aibrix.storage.local import LOCAL_STORAGE_PATH_VAR
 from aibrix.storage.types import StorageListOrdering
 
 logger = init_logger(__name__)
 
 p_metastore: Optional[BaseStorage] = None
+p_unlock_buffer: Optional[IntermediateBufferReference] = None
+p_unlock_options: Optional[PutObjectOptions] = None
 NUM_REQUESTS_PER_READ = 1024
 STATUS_REQUEST_LOCKING = "processing"
+_DEFAULT_REQUEST_LOCK_EXPIRATION_SECONDS = 3600
+_REQUEST_LOCK_OPTIONS = PutObjectOptions(
+    ttl_seconds=_DEFAULT_REQUEST_LOCK_EXPIRATION_SECONDS, set_if_not_exists=True
+)
 METASTORE_LIST_PAGE_SIZE = 1000
+_METASTORE_UNLOCK_BUFFER_NAME = "batch-metastore-unlock"
 JOB_KEY_PREFIX = "batchjob"
 JOB_STATUS_COPIES_PREFIX = "batchstatus_copies:%s"
 OLDEST_UNFINISHED_JOB_CREATED_AT_KEY = "batchjob_meta:oldest_unfinished_created_at"
@@ -81,7 +89,7 @@ def initialize_batch_metastore(storage_type=StorageType.AUTO, params={}):
         storage_type: Legacy storage type enum
         params: Storage-specific parameters
     """
-    global p_metastore
+    global p_metastore, p_unlock_buffer, p_unlock_options
 
     if storage_type == StorageType.AUTO and envs.STORAGE_REDIS_AVAILABLE:
         storage_type = StorageType.REDIS
@@ -134,6 +142,29 @@ def initialize_batch_metastore(storage_type=StorageType.AUTO, params={}):
             **create_params,
         )
         p_metastore = storage
+
+        p_unlock_buffer = None
+        p_unlock_options = None
+        buffer_provider = envs.BATCH_UNLOCK_BUFFER_PROVIDER
+        if buffer_provider == "memory":
+            p_unlock_buffer = storage.get_global_buffer_reference(
+                _METASTORE_UNLOCK_BUFFER_NAME,
+                provider=buffer_provider,
+                policy="boundflush",
+                max_items=envs.BATCH_UNLOCK_BUFFER_MAX_ITEMS,
+                max_bytes=envs.BATCH_UNLOCK_BUFFER_MAX_BYTES,
+                persist_delay_ms=envs.BATCH_UNLOCK_BUFFER_PERSIST_DELAY_MS,
+            )
+            if p_unlock_buffer is not None:
+                p_unlock_options = PutObjectOptions(
+                    buffer_scope="global", buffer_reference=p_unlock_buffer
+                )
+        elif buffer_provider != "disabled":
+            logger.warning(
+                "Batch metastore unlock buffer provider is unsupported; unlock buffering is disabled.",
+                provider=buffer_provider,
+                supported_providers=["memory", "disabled"],
+            )
     except Exception as e:
         logger.error("Failed to initialize metastore", error=str(e))  # type: ignore[call-arg]
         raise
@@ -158,16 +189,14 @@ def get_metastore_type() -> StorageType:
 async def set_metadata(
     key: str,
     value: str,
-    expiration_seconds: Optional[int] = None,
-    if_not_exists: bool = False,
+    options: Optional[PutObjectOptions] = None,
 ) -> bool:
     """Set metadata to metastore with advanced options.
 
     Args:
         key: Metadata key
         value: Metadata value
-        expiration_seconds: TTL in seconds for the key (Redis only)
-        if_not_exists: Only set if key doesn't exist (Redis NX operation)
+        options: Reusable write options, passed through without copying or mutation
 
     Returns:
         True if metadata was set, False if conditional operation failed
@@ -180,16 +209,6 @@ async def set_metadata(
         raise RuntimeError(
             "Batch metastore not initialized. Call initialize_batch_metastore() first."
         )
-
-    # Build options if needed
-    options = None
-    if expiration_seconds is not None or if_not_exists:
-        builder = PutObjectOptionsBuilder()
-        if expiration_seconds is not None:
-            builder.ttl_seconds(expiration_seconds)
-        if if_not_exists:
-            builder.if_not_exists()
-        options = builder.build()
 
     return await p_metastore.put_object(key, value, options=options)
 
@@ -234,7 +253,9 @@ async def delete_metadata(key: str) -> None:
     await p_metastore.delete_object(key)
 
 
-async def lock_request(key: str, expiration_seconds: int = 3600) -> bool:
+async def lock_request(
+    key: str, expiration_seconds: int = _DEFAULT_REQUEST_LOCK_EXPIRATION_SECONDS
+) -> bool:
     """Lock a request for processing.
 
     Args:
@@ -247,11 +268,15 @@ async def lock_request(key: str, expiration_seconds: int = 3600) -> bool:
     Raises:
         ValueError: If storage doesn't support locking operations
     """
+    options = (
+        _REQUEST_LOCK_OPTIONS
+        if expiration_seconds == _DEFAULT_REQUEST_LOCK_EXPIRATION_SECONDS
+        else PutObjectOptions(ttl_seconds=expiration_seconds, set_if_not_exists=True)
+    )
     return await set_metadata(
         key,
         STATUS_REQUEST_LOCKING,
-        expiration_seconds=expiration_seconds,
-        if_not_exists=True,
+        options=options,
     )
 
 
@@ -302,7 +327,13 @@ async def unlock_request(key: str, status: str) -> bool:
     Returns:
         True if status was set successfully
     """
-    return await set_metadata(key, status)
+    return await set_metadata(key, status, options=p_unlock_options)
+
+
+async def flush_unlock_request_buffer() -> None:
+    if p_metastore is None or p_unlock_buffer is None:
+        return
+    await p_unlock_buffer.buffer.wait_for_storage_flush()
 
 
 async def put_batch_job(batch_id: str, job: BatchJob) -> None:

@@ -6,12 +6,53 @@ This directory contains comprehensive tests for the aibrix storage module. The t
 
 - `test_base_storage.py` - Core storage functionality tests that run against all storage implementations
 - `test_local_storage.py` - LocalStorage specific tests
+- `test_intermediate_buffer.py` - Intermediate buffer policies, workers, stores, and storage integration tests
 - `test_s3_storage.py` - S3Storage specific tests (requires S3 configuration)
 - `test_redis_storage.py` - Redis storage tests (integration tests require Redis server)
 - `test_factory.py` - Storage factory tests
 - `conftest.py` - Pytest fixtures and configuration
 
 ## Running Tests
+
+### Intermediate Buffer Admission
+
+For `boundflush` buffers with `max_items` configured, admission is capped at
+`2 * max_items` reserved, active, and in-flight writes. A put waits for capacity
+before staging, then returns without waiting for its own persistence. Slots
+return after successful persistence or safe handoff to the unlimited fallback.
+Fallback backlog is not capped, so writes can continue during backend outages.
+Byte-only configurations keep their existing soft byte-trigger behavior.
+
+The default boundflush delay and `AIBRIX_BATCH_UNLOCK_BUFFER_PERSIST_DELAY_MS`
+are 50 ms; explicit delay overrides remain supported. The delay is a flush
+trigger, not a hard persistence latency guarantee.
+
+For repeated unconditional bytes/text writes with an existing
+`IntermediateBufferReference`, construct `PutObjectOptions` once with that
+reference and reuse it in `await storage.put_object(key, data, options=options)`.
+The internal buffering helper waits before UTF-8 conversion and entry
+construction, without per-write Readers or option objects. Buffered batch
+unlocks reuse options created during metastore initialization. `set_metadata()`
+passes supplied options through without copying or mutation and accepts no
+TTL or conditional overrides. Default one-hour request locks reuse a prebuilt
+TTL/NX option; custom lock expirations construct a separate option.
+Streams retain Reader-based staging; the public storage interface is unchanged.
+
+Buffer payload, configuration, reference, operation, and batch records are
+slotted frozen dataclasses: named fields, equality, and `dataclasses.replace`
+remain supported, but records no longer expose an instance `__dict__`.
+Memory buffers create one immutable operation record at staging and reuse it
+in prepared batches; the retryable store's latest-value index shares that
+record. Preparation does not commit data, and later commits preserve newer
+versions. Prefix removal retains the queue object instead of copying its tail.
+ASCII key sizing avoids a temporary encoded key without changing non-ASCII
+UTF-8 byte accounting.
+
+Run the admission, cancellation, shutdown, and fallback regressions with:
+
+```bash
+poetry run pytest tests/storage/test_intermediate_buffer.py tests/batch/test_batch_metastore.py
+```
 
 ### Local Storage Tests Only
 

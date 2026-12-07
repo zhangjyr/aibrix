@@ -21,6 +21,7 @@ import aibrix.client.redis as redis
 from aibrix import envs
 from aibrix.metadata.core.metrics.tracking import record_backend_operation
 from aibrix.storage.base import (
+    BufferedEntry,
     PutObjectOptions,
     StorageConfig,
     StorageType,
@@ -166,6 +167,126 @@ class RedisStorage(BaseStorage2):
             return parts[0], parts[1]
         return None, key
 
+    def _encode_put_data(
+        self, data: Union[bytes, str, BinaryIO, TextIO, Reader]
+    ) -> bytes:
+        if isinstance(data, str):
+            return data.encode("utf-8")
+        if isinstance(data, bytes):
+            return data
+        reader = self._wrap_data(data)
+        return reader.read_all()
+
+    async def _put_object_with_pipeline(
+        self,
+        redis_client: redis.AsyncRedis,
+        *,
+        key: str,
+        data_bytes: bytes,
+        redis_ex: Optional[int],
+        redis_px: Optional[int],
+    ) -> bool:
+        parent_key, item_key = self._parse_hierarchical_key(key)
+        storage_key = self._prefixed_key(key)
+        timestamps_all_key = self._prefixed_key("timestamps:all")
+        timestamp = time.time()
+
+        from aibrix.client.redis import run_pipeline
+
+        def _pipeline_callback(pipe) -> None:
+            pipe.set(storage_key, data_bytes, ex=redis_ex, px=redis_px)
+            pipe.zadd(timestamps_all_key, {storage_key: timestamp}, nx=True)
+            if parent_key is None:
+                return
+            storage_parent_key = self._prefixed_key(parent_key)
+            pipe.sadd(f"{storage_parent_key}:index", item_key)
+            pipe.zadd(
+                self._prefixed_key(f"timestamps:{parent_key}"),
+                {item_key: timestamp},
+            )
+
+        results = await run_pipeline(redis_client, _pipeline_callback)
+        if not results or results[0] is None:
+            return False
+        if parent_key is None or len(results) < 2 or results[1] != 0:
+            return True
+
+        existing_timestamp = await redis_client.zscore(timestamps_all_key, storage_key)
+        if existing_timestamp is None:
+            raise RuntimeError(
+                f"Redis timestamps:all lost score for existing key {storage_key!r}"
+            )
+        await redis_client.zadd(
+            self._prefixed_key(f"timestamps:{parent_key}"),
+            {item_key: float(existing_timestamp)},
+        )
+        return True
+
+    async def _persist_buffered_entries(
+        self, entries: list[tuple[str, BufferedEntry | None]]
+    ) -> None:
+        if not entries:
+            return
+        if any(
+            entry is None
+            or entry.content_type is not None
+            or entry.metadata is not None
+            for _, entry in entries
+        ):
+            await super()._persist_buffered_entries(entries)
+            return
+
+        redis_client = await self._get_redis()
+        timestamp = time.time()
+        timestamps_all_key = self._prefixed_key("timestamps:all")
+
+        from aibrix.client.redis import run_pipeline
+
+        def _pipeline_callback(pipe) -> None:
+            for key, entry in entries:
+                assert entry is not None  # Tombstones use the ordered base callback.
+                parent_key, item_key = self._parse_hierarchical_key(key)
+                storage_key = self._prefixed_key(key)
+                pipe.set(storage_key, entry.data)
+                pipe.zadd(timestamps_all_key, {storage_key: timestamp}, nx=True)
+                if parent_key is None:
+                    continue
+                storage_parent_key = self._prefixed_key(parent_key)
+                pipe.sadd(f"{storage_parent_key}:index", item_key)
+                pipe.zadd(
+                    self._prefixed_key(f"timestamps:{parent_key}"),
+                    {item_key: timestamp},
+                )
+
+        results = await run_pipeline(redis_client, _pipeline_callback)
+        overwritten_entries: list[tuple[str, str]] = []
+        result_index = 0
+        for key, _ in entries:
+            result_index += 1  # set
+            global_timestamp_added = results[result_index]
+            result_index += 1  # timestamps:all zadd
+            parent_key, item_key = self._parse_hierarchical_key(key)
+            if parent_key is None:
+                continue
+            result_index += 1  # parent sadd
+            result_index += 1  # parent zadd
+            if global_timestamp_added == 0:
+                overwritten_entries.append((parent_key, item_key))
+
+        for parent_key, item_key in overwritten_entries:
+            storage_key = self._prefixed_key(f"{parent_key}/{item_key}")
+            existing_timestamp = await redis_client.zscore(
+                timestamps_all_key, storage_key
+            )
+            if existing_timestamp is None:
+                raise RuntimeError(
+                    f"Redis timestamps:all lost score for existing key {storage_key!r}"
+                )
+            await redis_client.zadd(
+                self._prefixed_key(f"timestamps:{parent_key}"),
+                {item_key: float(existing_timestamp)},
+            )
+
     async def put_object(
         self,
         key: str,
@@ -190,20 +311,22 @@ class RedisStorage(BaseStorage2):
         Returns:
             True if object was stored, False if conditional operation failed
         """
+        if await self._maybe_put_buffered_object(
+            key,
+            data,
+            content_type,
+            metadata,
+            options,
+        ):
+            return True
+
         # Validate options
         self._validate_put_options(options)
 
         redis_client = await self._get_redis()
 
         # Convert data to bytes
-        if isinstance(data, str):
-            data_bytes = data.encode("utf-8")
-        elif isinstance(data, bytes):
-            data_bytes = data
-        else:
-            # File-like object or Reader
-            reader = self._wrap_data(data)
-            data_bytes = reader.read_all()
+        data_bytes = self._encode_put_data(data)
 
         # Parse hierarchical key
         parent_key, item_key = self._parse_hierarchical_key(key)
@@ -226,6 +349,15 @@ class RedisStorage(BaseStorage2):
 
             redis_nx = options.set_if_not_exists
             redis_xx = options.set_if_exists
+
+            if options.pipeline_write and not redis_nx and not redis_xx:
+                return await self._put_object_with_pipeline(
+                    redis_client,
+                    key=key,
+                    data_bytes=data_bytes,
+                    redis_ex=redis_ex,
+                    redis_px=redis_px,
+                )
 
         # Store the actual data with options
         result = await redis_client.set(
@@ -300,6 +432,10 @@ class RedisStorage(BaseStorage2):
         Raises:
             FileNotFoundError: If object does not exist
         """
+        buffered_data = await self._get_buffered_object(key, range_start, range_end)
+        if buffered_data is not None:
+            return buffered_data
+
         redis_client = await self._get_redis()
 
         data = await redis_client.get(self._prefixed_key(key))
@@ -325,6 +461,9 @@ class RedisStorage(BaseStorage2):
         Args:
             key: Object key/path
         """
+        if await self._delete_buffered_object(key):
+            return
+
         redis_client = await self._get_redis()
 
         # Parse hierarchical key
@@ -560,6 +699,10 @@ class RedisStorage(BaseStorage2):
         Returns:
             True if object exists, False otherwise
         """
+        buffered_exists = await self._buffered_object_exists(key)
+        if buffered_exists is not None:
+            return buffered_exists
+
         redis_client = await self._get_redis()
         return bool(await redis_client.exists(self._prefixed_key(key)))
 
@@ -575,6 +718,10 @@ class RedisStorage(BaseStorage2):
         Raises:
             FileNotFoundError: If object does not exist
         """
+        buffered_size = await self._get_buffered_object_size(key)
+        if buffered_size is not None:
+            return buffered_size
+
         redis_client = await self._get_redis()
 
         storage_key = self._prefixed_key(key)

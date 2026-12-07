@@ -95,6 +95,15 @@ class S3Storage(BaseStorage2):
         options: Optional[PutObjectOptions] = None,
     ) -> bool:
         """Put an object to S3."""
+        if await self._maybe_put_buffered_object(
+            key,
+            data,
+            content_type,
+            metadata,
+            options,
+        ):
+            return True
+
         # Validate options (S3 doesn't support advanced options)
         self._validate_put_options(options)
 
@@ -175,6 +184,10 @@ class S3Storage(BaseStorage2):
         range_end: Optional[int] = None,
     ) -> bytes:
         """Get an object from S3 with optional range support."""
+        buffered_data = await self._get_buffered_object(key, range_start, range_end)
+        if buffered_data is not None:
+            return buffered_data
+
         kwargs = {
             "Bucket": self.bucket_name,
             "Key": key,
@@ -199,6 +212,9 @@ class S3Storage(BaseStorage2):
 
     async def delete_object(self, key: str) -> None:
         """Delete an object from S3."""
+        if await self._delete_buffered_object(key):
+            return
+
         await asyncio.get_event_loop().run_in_executor(
             None, lambda: self.client.delete_object(Bucket=self.bucket_name, Key=key)
         )
@@ -283,6 +299,9 @@ class S3Storage(BaseStorage2):
 
     async def object_exists(self, key: str) -> bool:
         """Check if object exists in S3."""
+        buffered_exists = await self._buffered_object_exists(key)
+        if buffered_exists is not None:
+            return buffered_exists
 
         def _head_object():
             try:
@@ -297,6 +316,9 @@ class S3Storage(BaseStorage2):
 
     async def get_object_size(self, key: str) -> int:
         """Get object size in bytes."""
+        buffered_size = await self._get_buffered_object_size(key)
+        if buffered_size is not None:
+            return buffered_size
 
         def _head_object():
             try:

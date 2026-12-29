@@ -920,6 +920,41 @@ async def test_execute_worker_raises_after_output_persistence_failure_threshold(
 
 
 @pytest.mark.asyncio
+async def test_execute_worker_keeps_in_progress_when_reconciled_tail_uses_zero_local_total(
+    monkeypatch,
+):
+    job = _make_job(total=1)
+    driver = BaseJobDriver(
+        InfrastructureContext(),
+        SingleJobRunner(job),
+        ExternalRuntime(None),
+    )
+    driver._engine = _CapturingEngine()
+
+    async def read_job_next_request(_job, _start_index=0):
+        if _start_index < 0:
+            yield {}
+
+    # Simulate a edge case that all job requests are done.
+    async def next_pass_done(_job):
+        return -1
+
+    from aibrix.batch.job_driver import base as base_module
+
+    monkeypatch.setattr(
+        base_module.storage, "read_job_next_request", read_job_next_request
+    )
+    monkeypatch.setattr(driver, "_get_next_pass_start", next_pass_done)
+
+    result = await driver.execute_worker(job.job_id, next_pass_start=0)
+
+    assert result.status.state == BatchJobState.IN_PROGRESS
+    assert result.status.conditions is None
+    assert result.status.request_counts.total == 1
+    assert driver._get_local_request_counts(job.job_id).total == 0
+
+
+@pytest.mark.asyncio
 async def test_execute_worker_stats_fallback_preserves_failed_count(monkeypatch):
     job = _make_job(total=3)
     driver, _ = _driver(job, capacity=2, fail_indices={1})
